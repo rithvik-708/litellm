@@ -3,18 +3,20 @@ from typing import Final
 
 import pytest
 
+from litellm.litellm_core_utils.core_helpers import attribute_or_none, spread
 from litellm.llms.anthropic.messages.stream_assembly import (
     anthropic_message_delta_fields,
     anthropic_sse_error_events,
     anthropic_sse_reads_alike,
     assemble_anthropic_sse_stream,
+    build_usage_only_response_from_chunks,
     collapse_pure_text_chunks,
     has_unreadable_json_event,
     is_anthropic_sse_stream,
     is_raw_sse_stream,
     is_sse_error_stream,
 )
-from litellm.types.utils import Choices
+from litellm.types.utils import Choices, Usage
 
 
 def _frame(event: str, data: dict[str, object]) -> bytes:
@@ -731,3 +733,43 @@ def test_copies_of_a_delta_only_httpx_dispatches_do_not_read_alike(line_break: b
     assert not anthropic_sse_reads_alike(
         _message(_block_start(0, _TEXT_BLOCK), _text(0, "4111 "), repeated, hidden, hidden, _stop(0))
     )
+
+
+ADVISOR_ITERATIONS: Final = [
+    {"type": "message", "input_tokens": 30, "output_tokens": 12},
+    {"type": "advisor_message", "model": "claude-opus-5-5", "input_tokens": 9000, "output_tokens": 600},
+    {"type": "message", "input_tokens": 40, "output_tokens": 8},
+]
+
+ADVISED_STREAM: Final = (
+    *ANTHROPIC_STREAM[:5],
+    _frame(
+        "message_delta",
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn"},
+            "usage": {"input_tokens": 70, "output_tokens": 20, "iterations": ADVISOR_ITERATIONS},
+        },
+    ),
+    _frame("message_stop", {"type": "message_stop"}),
+)
+
+
+def _usage_of(response: object) -> Usage:
+    usage: Final = attribute_or_none(response, "usage")
+    assert isinstance(usage, Usage)
+    return usage
+
+
+def test_assembled_stream_keeps_the_advisor_iterations_out_of_the_executor_tokens():
+    usage: Final = _usage_of(assemble_anthropic_sse_stream(ADVISED_STREAM))
+
+    assert (usage.prompt_tokens, usage.completion_tokens) == (70, 20)
+    assert spread(attribute_or_none(usage, "iterations")) == tuple(ADVISOR_ITERATIONS)
+
+
+def test_usage_only_response_keeps_the_advisor_iterations_for_pricing():
+    usage: Final = _usage_of(build_usage_only_response_from_chunks(ADVISED_STREAM, model="claude-sonnet-5-5"))
+
+    assert (usage.prompt_tokens, usage.completion_tokens) == (70, 20)
+    assert spread(attribute_or_none(usage, "iterations")) == tuple(ADVISOR_ITERATIONS)

@@ -23,7 +23,7 @@ pub(super) struct ReportedUsage {
     service_tier: Option<String>,
     /// The `iterations` list, which Python carries onto its `Usage` as it is.
     iterations: Option<Vec<Value>>,
-    /// What a non-empty `iterations` list sums to, which replaces the top-level counts.
+    /// What the executor's iterations sum to, which replaces the top-level counts when there are any.
     summed: Option<IterationSums>,
 }
 
@@ -71,6 +71,12 @@ fn text(value: Option<&Value>) -> Option<String> {
     value.and_then(Value::as_str).map(str::to_owned)
 }
 
+/// `AnthropicConfig.executor_iterations`: Anthropic bills `advisor_message` iterations at the advisor model's rates
+/// and leaves them out of the top-level usage.
+fn is_executor_iteration(iteration: &Value) -> bool {
+    iteration.get("type").and_then(Value::as_str) != Some("advisor_message")
+}
+
 fn thinking_tokens(usage: &Map<String, Value>) -> Option<u64> {
     usage
         .get("output_tokens_details")
@@ -78,7 +84,7 @@ fn thinking_tokens(usage: &Map<String, Value>) -> Option<u64> {
 }
 
 impl IterationSums {
-    fn of(iterations: &[Value]) -> Self {
+    fn of(iterations: &[&Value]) -> Self {
         let empty = Map::new();
         let iterations: Vec<&Map<String, Value>> = iterations
             .iter()
@@ -152,8 +158,14 @@ impl ReportedUsage {
             service_tier: text(usage.get("service_tier")),
             iterations: iterations.cloned(),
             summed: iterations
-                .filter(|iterations| !iterations.is_empty())
-                .map(|iterations| IterationSums::of(iterations)),
+                .map(|iterations| {
+                    iterations
+                        .iter()
+                        .filter(|iteration| is_executor_iteration(iteration))
+                        .collect::<Vec<&Value>>()
+                })
+                .filter(|executor| !executor.is_empty())
+                .map(|executor| IterationSums::of(&executor)),
         }
     }
 }
@@ -653,6 +665,45 @@ mod tests {
                 &logged["cache_creation_input_tokens"]
             ),
             (&json!(122), &json!(27), &json!(13), &json!(4))
+        );
+    }
+
+    #[rstest]
+    #[case::executor_and_compaction_iterations_are_summed(
+        json!([
+            {"type": "compaction", "input_tokens": 100, "output_tokens": 20},
+            {"type": "advisor_message", "model": "advisor", "input_tokens": 900, "output_tokens": 60,
+             "cache_read_input_tokens": 50, "cache_creation_input_tokens": 70},
+            {"type": "message", "input_tokens": 5, "output_tokens": 7, "cache_read_input_tokens": 3}
+        ]),
+        (105, 27, 3, 0)
+    )]
+    #[case::advisor_iterations_alone_leave_the_top_level_counts(
+        json!([{"type": "advisor_message", "model": "advisor", "input_tokens": 900, "output_tokens": 60}]),
+        (5, 7, 3, 0)
+    )]
+    fn advisor_iterations_are_not_counted_as_executor_usage(
+        #[case] iterations: Value,
+        #[case] expected: (u64, u64, u64, u64),
+    ) {
+        let reported = json!({
+            "input_tokens": 5, "output_tokens": 7, "cache_read_input_tokens": 3, "iterations": iterations
+        });
+        let logged = counted(reported, NO_REASONING, 0);
+        let (fresh, output, cache_read, cache_write) = expected;
+        assert_eq!(
+            (
+                &logged["prompt_tokens"],
+                &logged["completion_tokens"],
+                &logged["cache_read_input_tokens"],
+                &logged["cache_creation_input_tokens"]
+            ),
+            (
+                &json!(fresh + cache_read + cache_write),
+                &json!(output),
+                &json!(cache_read),
+                &json!(cache_write)
+            )
         );
     }
 

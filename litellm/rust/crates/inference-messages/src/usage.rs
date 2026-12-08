@@ -6,8 +6,9 @@
 use litellm_cost::call::{InferenceGeo, Speed};
 use litellm_cost::query::{CacheReads, CacheWrites, Modalities, TokenUsage, WebSearchUse};
 use litellm_llms_types::formats::messages::{
-    CacheCreationUsage, MessagesUsage, Speed as WireSpeed, UsageIteration,
+    CacheCreationUsage, MessagesUsage, Speed as WireSpeed, UsageIteration, UsageIterationType,
 };
+use litellm_llms_types::recognized::Recognized;
 use serde_json::{Map, Value};
 
 /// A call's billed quantities and the service tier the provider says it served
@@ -26,16 +27,37 @@ pub(crate) struct UsageContext {
 
 /// What Python prices outside the Rust token path, so a call whose answer uses it is left `Deferred`. Each variant
 /// names both the answer that leaves a call unpriced ([`meter_usage`]) and the request that can get such an answer
-/// ([`Unpriced::requested_by`]), so a caller that must know before the call reads the same rule. The route prices every
-/// usage it reads today, so there is none, and a new deferral does not compile until it names its request
+/// ([`Unpriced::requested_by`]), so a caller that must know before the call reads the same rule. A new deferral does not
+/// compile until it names its request
 #[derive(Clone, Copy, Debug, PartialEq, Eq, strum::IntoStaticStr, strum::VariantArray)]
-pub enum Unpriced {}
+pub enum Unpriced {
+    /// `advisor_message` iterations, which bill at the rates of the advisor model each names rather than the
+    /// response's, so Python prices them per model
+    AdvisorIterations,
+}
 
 impl Unpriced {
     /// Whether `request` can get an answer this leaves unpriced
-    pub fn requested_by(self, _request: &Map<String, Value>) -> bool {
-        match self {}
+    pub fn requested_by(self, request: &Map<String, Value>) -> bool {
+        match self {
+            Self::AdvisorIterations => advises(request),
+        }
     }
+}
+
+/// Whether `request` offers the advisor tool, of any `advisor_*` version
+fn advises(request: &Map<String, Value>) -> bool {
+    request
+        .get("tools")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|tool| tool.get("type")?.as_str())
+        .any(|kind| kind.starts_with("advisor_"))
+}
+
+fn is_advisor_iteration(iteration: &UsageIteration) -> bool {
+    iteration.iteration_type == Recognized::Known(UsageIterationType::AdvisorMessage)
 }
 
 /// The first of [`Unpriced`] that `request` can get an answer priced by, before it is sent
@@ -63,7 +85,11 @@ pub(crate) fn meter_usage(
     usage: &MessagesUsage,
     context: UsageContext,
 ) -> Result<Metered, Unpriced> {
-    let iterations = usage.iterations.as_deref().filter(|its| !its.is_empty());
+    let reported = usage.iterations.as_deref().unwrap_or_default();
+    if reported.iter().any(is_advisor_iteration) {
+        return Err(Unpriced::AdvisorIterations);
+    }
+    let iterations = Some(reported).filter(|its| !its.is_empty());
     let counts = match iterations {
         Some(iterations) => Counts::from_iterations(iterations),
         None => Counts::of(usage),
@@ -282,6 +308,44 @@ mod tests {
         );
         let billed = meter_usage(&read, UsageContext::default()).unwrap().usage;
         assert_eq!(billed.web_search.map(|used| used.requests), expected);
+    }
+
+    #[rstest]
+    #[case::advisor_and_message(json!([
+        {"type": "message", "input_tokens": 232, "output_tokens": 400},
+        {"type": "advisor_message", "model": "claude-opus-5-5", "input_tokens": 25084, "output_tokens": 458},
+    ]), Err(Unpriced::AdvisorIterations))]
+    #[case::compaction_and_message(json!([
+        {"type": "compaction", "input_tokens": 1000, "output_tokens": 500},
+        {"type": "message", "input_tokens": 100, "output_tokens": 50},
+    ]), Ok(1650))]
+    fn advisor_iterations_leave_the_usage_to_python(
+        #[case] iterations: serde_json::Value,
+        #[case] expected: Result<u64, Unpriced>,
+    ) {
+        let read =
+            usage(json!({"input_tokens": 100, "output_tokens": 50, "iterations": iterations}));
+
+        let metered = meter_usage(&read, UsageContext::default())
+            .map(|metered| metered.usage.prompt_tokens + metered.usage.output.text);
+
+        assert_eq!(metered, expected);
+    }
+
+    #[rstest]
+    #[case::advisor_tool(json!({"tools": [{"type": "advisor_20260301", "name": "advisor", "model": "m"}]}), true)]
+    #[case::other_tools(json!({"tools": [{"type": "web_search_20250305", "name": "web_search"}]}), false)]
+    #[case::no_tools(json!({}), false)]
+    fn a_request_offering_the_advisor_is_detected_before_the_call(
+        #[case] request: serde_json::Value,
+        #[case] advises: bool,
+    ) {
+        let request = request.as_object().unwrap().clone();
+
+        assert_eq!(
+            detect_unpriced(&request),
+            advises.then_some(Unpriced::AdvisorIterations)
+        );
     }
 
     #[rstest]

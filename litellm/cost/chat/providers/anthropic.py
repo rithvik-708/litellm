@@ -3,11 +3,11 @@ Helper util for handling anthropic-specific cost calculation
 - e.g.: prompt caching
 """
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Final, Optional
 
 from pydantic import TypeAdapter, ValidationError
-from typing_extensions import ReadOnly, TypedDict
+from typing_extensions import ReadOnly, Required, TypedDict
 
 import litellm
 from litellm.cost.shared.pricing_bridge import price_model
@@ -17,6 +17,8 @@ from litellm.cost.shared.utils import (
     get_provider_specific_speed_multiplier,
     get_web_search_requests_from_usage,
 )
+from litellm.litellm_core_utils.core_helpers import attribute_or_none
+from litellm.types.llms.anthropic import ADVISOR_MESSAGE_ITERATION
 
 if TYPE_CHECKING:
     from litellm.types.utils import ModelInfo, Usage
@@ -34,6 +36,17 @@ class _RefusalStopDetails(TypedDict, total=False):
 
 
 _REFUSAL_STOP_DETAILS: Final[TypeAdapter[_RefusalStopDetails]] = TypeAdapter(_RefusalStopDetails)
+
+
+class _AdvisorIteration(TypedDict, total=False):
+    type: ReadOnly[Required[str]]
+    model: ReadOnly[Required[str]]
+
+
+_USAGE_ITERATIONS: Final[TypeAdapter[Sequence[Mapping[str, object]] | None]] = TypeAdapter(
+    Sequence[Mapping[str, object]] | None
+)
+_ADVISOR_ITERATION: Final[TypeAdapter[_AdvisorIteration]] = TypeAdapter(_AdvisorIteration)
 
 
 def is_unbilled_refusal(message: Mapping[str, object], output_tokens: int) -> bool:
@@ -62,9 +75,30 @@ def cost_per_token(
     priced: Final = price_model(
         model=model, provider="anthropic", usage=usage, service_tier=service_tier, row=model_info
     )
-    if priced is not None:
-        return priced
-    return _python_cost_per_token(model, usage, service_tier, model_info)
+    executor_prompt, executor_completion = (
+        priced if priced is not None else _python_cost_per_token(model, usage, service_tier, model_info)
+    )
+    advisor_prompt, advisor_completion = advisor_iterations_cost(usage)
+    return executor_prompt + advisor_prompt, executor_completion + advisor_completion
+
+
+def advisor_iterations_cost(usage: "Usage") -> tuple[float, float]:
+    """Prompt and completion cost of the ``advisor_message`` iterations in ``usage``, each at the public rates of the
+    advisor model it names. Anthropic bills them apart from the executor and leaves them out of its top-level usage.
+    Pricing commitments are per model, so the executor's tier and deployment overrides do not carry over."""
+    from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+
+    iterations: Final = _USAGE_ITERATIONS.validate_python(attribute_or_none(usage, "iterations")) or ()
+    costs: Final = tuple(
+        generic_cost_per_token(
+            model=_ADVISOR_ITERATION.validate_python(iteration)["model"],
+            usage=AnthropicConfig().calculate_usage(usage_object=iteration, reasoning_content=None),
+            custom_llm_provider="anthropic",
+        )
+        for iteration in iterations
+        if iteration.get("type") == ADVISOR_MESSAGE_ITERATION
+    )
+    return sum(prompt for prompt, _ in costs), sum(completion for _, completion in costs)
 
 
 def _python_cost_per_token(

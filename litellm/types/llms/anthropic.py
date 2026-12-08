@@ -139,6 +139,7 @@ class AnthropicToolSearchToolBM25(TypedDict, total=False):
 
 
 ANTHROPIC_ADVISOR_TOOL_TYPE: Final = "advisor_20260301"
+ADVISOR_MESSAGE_ITERATION: Final = "advisor_message"
 
 
 class AnthropicAdvisorTool(TypedDict, total=False):
@@ -694,7 +695,8 @@ class ContextManagementResponse(TypedDict, total=False):
 class UsageIteration(TypedDict, total=False):
     """One sampling iteration's token usage (compact_20260112)."""
 
-    type: Required[Literal["compaction", "message"]]
+    type: Required[Literal["compaction", "message", "advisor_message", "fallback_message"]]
+    model: ReadOnly[str]
     input_tokens: int
     output_tokens: int
 

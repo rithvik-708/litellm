@@ -2,6 +2,7 @@ import copy
 import itertools
 import json
 import logging
+import math
 import sys
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping
@@ -29,6 +30,7 @@ from litellm.constants import (
     RESPONSE_FORMAT_TOOL_NAME,
     RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION,
 )
+from litellm.litellm_core_utils.core_helpers import attribute_or_none
 from litellm.litellm_core_utils.prompt_templates.factory import anthropic_messages_pt
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field, parts_of
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
@@ -62,7 +64,15 @@ from litellm.types.llms.anthropic import (
 )
 from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicMessagesResponse
 from litellm.types.llms.openai import AllMessageValues, ChatCompletionToolCallFunctionChunk
-from litellm.types.utils import ChatCompletionToolCallChunk, Choices, Message, ModelResponse, ServerToolUse, Usage
+from litellm.types.utils import (
+    ChatCompletionToolCallChunk,
+    Choices,
+    Message,
+    ModelResponse,
+    PromptTokensDetailsWrapper,
+    ServerToolUse,
+    Usage,
+)
 from tests.unit.llms.anthropic.anthropic_docs_refusal import ANTHROPIC_DOCS_REFUSAL_MESSAGE
 
 
@@ -10140,6 +10150,154 @@ def test_calculate_usage_sums_compaction_and_message_iterations():
     assert usage.iterations is not None
     assert len(usage.iterations) == 2
     assert usage.iterations[0]["type"] == "compaction"
+
+
+ADVISOR_EXECUTOR_MODEL: Final = "claude-sonnet-5-5"
+ADVISOR_MODEL: Final = "claude-opus-5-5"
+
+
+def _advisor_iteration(**tokens: object) -> dict[str, object]:
+    return {"type": "advisor_message", "model": ADVISOR_MODEL, **tokens}
+
+
+EXECUTOR_ITERATIONS: Final = (
+    {
+        "type": "message",
+        "input_tokens": 232,
+        "cache_creation_input_tokens": 25634,
+        "cache_read_input_tokens": 0,
+        "output_tokens": 400,
+    },
+    {
+        "type": "message",
+        "input_tokens": 192,
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 25622,
+        "output_tokens": 257,
+    },
+)
+ADVISOR_ITERATIONS: Final = (
+    EXECUTOR_ITERATIONS[0],
+    _advisor_iteration(input_tokens=25084, cache_creation_input_tokens=0, cache_read_input_tokens=0, output_tokens=458),
+    EXECUTOR_ITERATIONS[1],
+)
+
+
+def _issue_usage(iterations: tuple[Mapping[str, object], ...]) -> dict[str, object]:
+    return {
+        "input_tokens": 424,
+        "cache_creation_input_tokens": 25634,
+        "cache_read_input_tokens": 25622,
+        "output_tokens": 657,
+        "iterations": list(iterations),
+    }
+
+
+def _prompt_details(usage: Usage) -> PromptTokensDetailsWrapper:
+    details: Final = usage.prompt_tokens_details
+    assert details is not None
+    return details
+
+
+def _rate(model: str, key: str) -> float:
+    rate: Final = litellm.get_model_info(model=model, custom_llm_provider="anthropic").get(key)
+    assert isinstance(rate, float)
+    return rate
+
+
+def test_calculate_usage_counts_only_executor_iterations_when_the_advisor_ran():
+    usage: Final = AnthropicConfig().calculate_usage(
+        usage_object=_issue_usage(ADVISOR_ITERATIONS), reasoning_content=None
+    )
+
+    details: Final = _prompt_details(usage)
+    assert (usage.prompt_tokens, usage.completion_tokens) == (424 + 25634 + 25622, 657)
+    assert (details.text_tokens, details.cached_tokens, details.cache_creation_tokens) == (424, 25622, 25634)
+    assert attribute_or_none(usage, "iterations") == list(ADVISOR_ITERATIONS)
+
+
+def test_calculate_usage_still_bills_compaction_iterations_beside_an_advisor_iteration():
+    usage: Final = AnthropicConfig().calculate_usage(
+        usage_object={
+            "input_tokens": 100,
+            "output_tokens": 50,
+            "iterations": [
+                {"type": "compaction", "input_tokens": 1000, "output_tokens": 500},
+                _advisor_iteration(input_tokens=9000, output_tokens=700),
+                {"type": "message", "input_tokens": 100, "output_tokens": 50},
+            ],
+        },
+        reasoning_content=None,
+    )
+
+    assert (usage.prompt_tokens, usage.completion_tokens) == (1100, 550)
+
+
+def test_calculate_usage_keeps_advisor_cache_writes_and_thinking_out_of_the_executor_details():
+    usage: Final = AnthropicConfig().calculate_usage(
+        usage_object={
+            "input_tokens": 10,
+            "output_tokens": 40,
+            "iterations": [
+                {
+                    "type": "message",
+                    "input_tokens": 10,
+                    "output_tokens": 40,
+                    "cache_creation_input_tokens": 300,
+                    "cache_creation": {"ephemeral_5m_input_tokens": 300, "ephemeral_1h_input_tokens": 0},
+                    "output_tokens_details": {"thinking_tokens": 15},
+                },
+                _advisor_iteration(
+                    input_tokens=5000,
+                    output_tokens=900,
+                    cache_creation_input_tokens=4000,
+                    cache_creation={"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 4000},
+                    output_tokens_details={"thinking_tokens": 800},
+                ),
+            ],
+        },
+        reasoning_content=None,
+    )
+
+    cache_writes: Final = _prompt_details(usage).cache_creation_token_details
+    assert cache_writes is not None
+    assert (cache_writes.ephemeral_5m_input_tokens, cache_writes.ephemeral_1h_input_tokens) == (300, 0)
+    completion_details: Final = usage.completion_tokens_details
+    assert completion_details is not None
+    assert completion_details.reasoning_tokens == 15
+
+
+def test_calculate_usage_reads_the_top_level_counts_when_only_advisor_iterations_are_reported():
+    usage: Final = AnthropicConfig().calculate_usage(
+        usage_object={
+            "input_tokens": 70,
+            "output_tokens": 30,
+            "cache_read_input_tokens": 20,
+            "iterations": [_advisor_iteration(input_tokens=5000, output_tokens=900)],
+        },
+        reasoning_content=None,
+    )
+
+    assert (usage.prompt_tokens, usage.completion_tokens) == (90, 30)
+    assert _prompt_details(usage).cached_tokens == 20
+
+
+def test_cost_per_token_prices_advisor_iterations_at_the_advisor_models_rates():
+    from litellm.cost.chat.providers.anthropic import cost_per_token
+
+    config: Final = AnthropicConfig()
+    with_advisor: Final = config.calculate_usage(usage_object=_issue_usage(ADVISOR_ITERATIONS), reasoning_content=None)
+    executor_only: Final = config.calculate_usage(
+        usage_object=_issue_usage(EXECUTOR_ITERATIONS), reasoning_content=None
+    )
+    advisor_input_rate: Final = _rate(ADVISOR_MODEL, "input_cost_per_token")
+    assert advisor_input_rate != _rate(ADVISOR_EXECUTOR_MODEL, "input_cost_per_token")
+
+    executor_cost: Final = sum(cost_per_token(model=ADVISOR_EXECUTOR_MODEL, usage=executor_only))
+    total_cost: Final = sum(cost_per_token(model=ADVISOR_EXECUTOR_MODEL, usage=with_advisor))
+
+    advisor_cost: Final = 25084 * advisor_input_rate + 458 * _rate(ADVISOR_MODEL, "output_cost_per_token")
+    assert math.isclose(total_cost, executor_cost + advisor_cost, rel_tol=1e-9)
 
 
 def test_calculate_usage_sums_cache_tokens_across_compaction_iterations():

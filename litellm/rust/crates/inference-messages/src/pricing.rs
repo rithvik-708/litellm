@@ -984,6 +984,37 @@ mod tests {
         assert!(priced.receipt.total > 0.0);
     }
 
+    #[rstest]
+    fn a_body_whose_usage_has_advisor_iterations_is_left_to_python(recording: Arc<Recording>) {
+        let pricing = call_pricing(
+            &recording,
+            &refusal_case("anthropic"),
+            RequestedPricing::default(),
+        );
+        let body: MessagesResponse = serde_json::from_value(serde_json::json!({
+            "id": "msg_01",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-5-5",
+            "content": [],
+            "stop_reason": "end_turn",
+            "stop_sequence": null,
+            "usage": {
+                "input_tokens": 424,
+                "output_tokens": 657,
+                "iterations": [
+                    {"type": "message", "input_tokens": 232, "output_tokens": 400},
+                    {"type": "advisor_message", "model": "claude-opus-5-5", "input_tokens": 25084, "output_tokens": 458},
+                    {"type": "message", "input_tokens": 192, "output_tokens": 257},
+                ],
+            },
+        }))
+        .unwrap();
+
+        assert_eq!(pricing.message(&body), Cost::Deferred);
+        assert!(recording.calls().is_empty());
+    }
+
     /// Prices as [`Recording`] does, plus the fixed fee an operator's `fixed_amount` margin adds to every call
     struct FixedFee;
 

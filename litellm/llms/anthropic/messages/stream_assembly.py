@@ -11,6 +11,7 @@ from pydantic import TypeAdapter
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
     as_str_mapping,
     decoded_json_object,
     is_undecodable_json_object,
@@ -409,6 +410,9 @@ def build_usage_only_response_from_chunks(
         usage_object["inference_geo"] = inference_geo
     if speed_from_stream is not None:
         usage_object["speed"] = speed_from_stream
+    iterations: Final = _reported_iterations(all_chunks)
+    if iterations:
+        usage_object["iterations"] = iterations
     usage_obj: Final = AnthropicConfig().calculate_usage(usage_object=usage_object, reasoning_content=None, speed=speed)
     return ModelResponse(
         model=resolved_model,
@@ -438,6 +442,18 @@ _ANTHROPIC_EVENT_TYPES: Final = frozenset(
 
 
 _ERROR_PAYLOAD_KEYS: Final = frozenset({"type", "error", "request_id"})
+
+
+def _reported_iterations(all_chunks: Sequence[object]) -> Sequence[object] | None:
+    """The ``usage.iterations`` of the stream's last ``message_delta``, which reports them cumulatively."""
+    sse_stream: Final = _joined_sse_stream(all_chunks)
+    if sse_stream is None:
+        return None
+    deltas: Final = (
+        event for event in reversed(_parsed_sse_events(sse_stream)) if event.get("type") == "message_delta"
+    )
+    usages: Final = (as_str_mapping(event.get("usage")) for event in deltas)
+    return next((as_object_list(usage.get("iterations")) for usage in usages if usage is not None), None)
 
 
 def _is_anthropic_event_type(event_type: object) -> bool:
