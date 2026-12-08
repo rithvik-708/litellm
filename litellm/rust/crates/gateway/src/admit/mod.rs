@@ -260,20 +260,20 @@ impl Admit {
             .then(|| Reason::new(Refused::Credential, "model_access_group_budget"))
     }
 
-    /// A caller with a budget is charged what the Rust route prices its call at, so a call the
-    /// route leaves unpriced would charge it nothing and never bring it nearer its budget. Such a
-    /// call goes to Python, which prices it: a body asking for what the route leaves unpriced, or a
-    /// model group the call can be served by, its fallbacks' too, with a deployment the route does
-    /// not price the body at, such as one whose row has no search price for a body offering web
-    /// search. One unpriced deployment anywhere in the group or its fallbacks sends the whole
-    /// call to Python on purpose, since that is the safe direction for budgets.
+    /// A body asking for what the route leaves unpriced goes to Python, which prices it, since the
+    /// spend log neither writes nor charges a call the route leaves unpriced. A caller with a budget
+    /// is charged what the Rust route prices its call at, so for it a model group the call can be
+    /// served by, its fallbacks' too, with a deployment the route does not price the body at, such
+    /// as one whose row has no search price for a body offering web search, goes to Python as well.
+    /// One unpriced deployment anywhere in the group or its fallbacks sends the whole call to Python
+    /// on purpose, since that is the safe direction for budgets.
     fn unpriced_reason(&self, caller: &Authenticated<RustRows>, fields: &Fields) -> Option<Reason> {
-        if budgets::counters(caller, budgets::Settings::default()).is_empty() {
-            return None;
-        }
         if let Some(unpriced) = litellm_inference_messages::detect_unpriced(fields) {
             let over = format!("unpriced {}", <&str>::from(unpriced));
             return Some(Reason::new(Refused::Body, over));
+        }
+        if budgets::counters(caller, budgets::Settings::default()).is_empty() {
+            return None;
         }
         let model = fields.get("model")?.as_str()?;
         let inference = self.inference.as_ref()?;

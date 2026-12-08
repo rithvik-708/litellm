@@ -30,6 +30,7 @@ from litellm.constants import (
     RESPONSE_FORMAT_TOOL_NAME,
     RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION,
 )
+from litellm.exceptions import ModelNotMappedError
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
 from litellm.litellm_core_utils.prompt_templates.factory import anthropic_messages_pt
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field, parts_of
@@ -10324,6 +10325,25 @@ def test_completion_cost_adds_the_advisor_iterations_to_a_chat_response():
         ADVISOR_MODEL, "output_cost_per_token"
     )
     assert math.isclose(total_cost, executor_cost + advisor_cost, rel_tol=1e-9)
+
+
+def test_cost_per_token_names_an_advisor_model_the_cost_map_does_not_price():
+    from litellm.cost.chat.providers.anthropic import cost_per_token
+
+    usage: Final = AnthropicConfig().calculate_usage(
+        usage_object={
+            "input_tokens": 10,
+            "output_tokens": 5,
+            "iterations": [
+                {"type": "message", "input_tokens": 10, "output_tokens": 5},
+                {"type": "advisor_message", "model": "claude-advisor-not-in-the-cost-map", "input_tokens": 9},
+            ],
+        },
+        reasoning_content=None,
+    )
+
+    with pytest.raises(ModelNotMappedError, match="claude-advisor-not-in-the-cost-map"):
+        cost_per_token(model=ADVISOR_EXECUTOR_MODEL, usage=usage)
 
 
 def test_calculate_usage_sums_cache_tokens_across_compaction_iterations():

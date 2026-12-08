@@ -17,7 +17,7 @@ from litellm.cost.shared.utils import (
     get_provider_specific_speed_multiplier,
     get_web_search_requests_from_usage,
 )
-from litellm.litellm_core_utils.core_helpers import attribute_or_none
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
 from litellm.types.llms.anthropic import ADVISOR_MESSAGE_ITERATION
 
 if TYPE_CHECKING:
@@ -43,9 +43,7 @@ class _AdvisorIteration(TypedDict, total=False):
     model: ReadOnly[Required[str]]
 
 
-_USAGE_ITERATIONS: Final[TypeAdapter[Sequence[Mapping[str, object]] | None]] = TypeAdapter(
-    Sequence[Mapping[str, object]] | None
-)
+_USAGE_ITERATIONS: Final[TypeAdapter[Sequence[object] | None]] = TypeAdapter(Sequence[object] | None)
 _ADVISOR_ITERATION: Final[TypeAdapter[_AdvisorIteration]] = TypeAdapter(_AdvisorIteration)
 
 
@@ -83,8 +81,12 @@ def cost_per_token(
 
 
 def _advisor_iterations(usage: "Usage") -> tuple[Mapping[str, object], ...]:
-    iterations: Final = _USAGE_ITERATIONS.validate_python(attribute_or_none(usage, "iterations")) or ()
-    return tuple(iteration for iteration in iterations if iteration.get("type") == ADVISOR_MESSAGE_ITERATION)
+    try:
+        iterations: Final = _USAGE_ITERATIONS.validate_python(attribute_or_none(usage, "iterations")) or ()
+    except ValidationError:
+        return ()
+    mappings: Final = (as_str_mapping(iteration) for iteration in iterations)
+    return tuple(it for it in mappings if it is not None and it.get("type") == ADVISOR_MESSAGE_ITERATION)
 
 
 def has_advisor_iterations(usage: "Usage") -> bool:

@@ -215,6 +215,21 @@ fn web_search() -> Value {
     json!({"tools": [{"type": "web_search_20250305", "name": "web_search"}]})
 }
 
+fn advisor() -> Value {
+    json!({"tools": [{"type": "advisor_20260301", "name": "advisor", "model": PRICED}]})
+}
+
+#[rstest]
+#[case::without_a_budget(json!({}))]
+#[case::with_a_max_budget(json!({"max_budget": 10.0, "spend": 9.5}))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_offering_the_advisor_goes_to_python(#[case] columns: Value) {
+    assert_eq!(
+        outcome_with(columns, PRICED, true, advisor()).await,
+        (Outcome::Python("body".to_owned()), 0)
+    );
+}
+
 fn thinking() -> Value {
     json!({"max_tokens": 2048, "thinking": {"type": "enabled", "budget_tokens": 1024}})
 }
