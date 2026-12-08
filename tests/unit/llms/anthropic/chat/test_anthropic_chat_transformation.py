@@ -10300,6 +10300,32 @@ def test_cost_per_token_prices_advisor_iterations_at_the_advisor_models_rates():
     assert math.isclose(total_cost, executor_cost + advisor_cost, rel_tol=1e-9)
 
 
+def test_completion_cost_adds_the_advisor_iterations_to_a_chat_response():
+    config: Final = AnthropicConfig()
+
+    def response_with(iterations: tuple[Mapping[str, object], ...]) -> ModelResponse:
+        return ModelResponse(
+            model=ADVISOR_EXECUTOR_MODEL,
+            usage=config.calculate_usage(usage_object=_issue_usage(iterations), reasoning_content=None),
+        )
+
+    executor_cost: Final = litellm.completion_cost(
+        completion_response=response_with(EXECUTOR_ITERATIONS),
+        model=ADVISOR_EXECUTOR_MODEL,
+        custom_llm_provider="anthropic",
+    )
+    total_cost: Final = litellm.completion_cost(
+        completion_response=response_with(ADVISOR_ITERATIONS),
+        model=ADVISOR_EXECUTOR_MODEL,
+        custom_llm_provider="anthropic",
+    )
+
+    advisor_cost: Final = 25084 * _rate(ADVISOR_MODEL, "input_cost_per_token") + 458 * _rate(
+        ADVISOR_MODEL, "output_cost_per_token"
+    )
+    assert math.isclose(total_cost, executor_cost + advisor_cost, rel_tol=1e-9)
+
+
 def test_calculate_usage_sums_cache_tokens_across_compaction_iterations():
     usage: Final = AnthropicConfig().calculate_usage(
         usage_object={

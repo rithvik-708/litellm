@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final
 
+from litellm.cost.chat.providers.anthropic import has_advisor_iterations
 from litellm.cost.shared.constants import NO_HIDDEN_PARAMS as _NO_HIDDEN_PARAMS
 from litellm.cost.shared.constants import RUST_PRICED_CALL_TYPES as _RUST_PRICED_CALL_TYPES
 from litellm.cost.shared.constants import RUST_PRICED_PROVIDERS as _RUST_PRICED_PROVIDERS
@@ -77,8 +78,11 @@ def rust_priced_cost(
 ) -> float | None:
     """``completion_cost`` of a Claude token call on the /v1/messages providers, priced in Rust. ``None`` where
     ``completion_cost`` prices the call the old way: another provider or call kind, built-in tools other than a
-    reported web search, a provider-stated cost, or a call the Rust core leaves to Python."""
+    reported web search, a provider-stated cost, advisor iterations billed at another model's rates, or a call the
+    Rust core leaves to Python."""
     if call_type not in _RUST_PRICED_CALL_TYPES or model is None or usage is None:
+        return None
+    if has_advisor_iterations(usage):
         return None
     if not isinstance(custom_llm_provider, str) or custom_llm_provider not in _RUST_PRICED_PROVIDERS:
         return None

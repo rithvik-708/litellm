@@ -82,21 +82,28 @@ def cost_per_token(
     return executor_prompt + advisor_prompt, executor_completion + advisor_completion
 
 
+def _advisor_iterations(usage: "Usage") -> tuple[Mapping[str, object], ...]:
+    iterations: Final = _USAGE_ITERATIONS.validate_python(attribute_or_none(usage, "iterations")) or ()
+    return tuple(iteration for iteration in iterations if iteration.get("type") == ADVISOR_MESSAGE_ITERATION)
+
+
+def has_advisor_iterations(usage: "Usage") -> bool:
+    return bool(_advisor_iterations(usage))
+
+
 def advisor_iterations_cost(usage: "Usage") -> tuple[float, float]:
     """Prompt and completion cost of the ``advisor_message`` iterations in ``usage``, each at the public rates of the
     advisor model it names. Anthropic bills them apart from the executor and leaves them out of its top-level usage.
     Pricing commitments are per model, so the executor's tier and deployment overrides do not carry over."""
     from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 
-    iterations: Final = _USAGE_ITERATIONS.validate_python(attribute_or_none(usage, "iterations")) or ()
     costs: Final = tuple(
         generic_cost_per_token(
             model=_ADVISOR_ITERATION.validate_python(iteration)["model"],
             usage=AnthropicConfig().calculate_usage(usage_object=iteration, reasoning_content=None),
             custom_llm_provider="anthropic",
         )
-        for iteration in iterations
-        if iteration.get("type") == ADVISOR_MESSAGE_ITERATION
+        for iteration in _advisor_iterations(usage)
     )
     return sum(prompt for prompt, _ in costs), sum(completion for _, completion in costs)
 
