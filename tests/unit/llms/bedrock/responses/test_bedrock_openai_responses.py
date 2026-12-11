@@ -281,7 +281,8 @@ class TestProviderResolution:
 
 
 class TestUnsupportedToolDrop:
-    """Codex sends a web_search tool on every turn; bedrock-runtime 400s the whole request over it."""
+    """Codex sends a web_search tool on every turn, and bedrock-runtime 400s the whole request over it
+    unless the model runs hosted web search."""
 
     _WEB_SEARCH_TOOL = {"type": "web_search", "external_web_access": False}
     _SHELL_TOOL = {"type": "function", "name": "shell", "parameters": {"type": "object", "properties": {}}}
@@ -290,16 +291,20 @@ class TestUnsupportedToolDrop:
         "name": "multi_agent_v1",
         "tools": [{"type": "function", "name": "spawn_agent"}],
     }
+    _NO_WEB_SEARCH: Final = {MODEL: {"supported_endpoints": ["/v1/responses"]}}
 
-    def _outbound_tools(self, tools: list[dict]) -> object:
-        params = _cfg().map_openai_params(response_api_optional_params={"tools": tools}, model=MODEL, drop_params=False)
-        body = _cfg().transform_responses_api_request(
-            model=MODEL,
-            input="count the lines",
-            response_api_optional_request_params=params,
-            litellm_params=GenericLiteLLMParams(),
-            headers={},
-        )
+    def _outbound_tools(self, tools: list[dict], model_cost: dict[str, object] = _NO_WEB_SEARCH) -> object:
+        with patch.object(litellm, "model_cost", model_cost):  # test-quality-ok: the tool filter reads the global cost map by design
+            params = _cfg().map_openai_params(
+                response_api_optional_params={"tools": tools}, model=MODEL, drop_params=False
+            )
+            body = _cfg().transform_responses_api_request(
+                model=MODEL,
+                input="count the lines",
+                response_api_optional_request_params=params,
+                litellm_params=GenericLiteLLMParams(),
+                headers={},
+            )
         return body.get("tools")
 
     def test_codex_default_tools_reach_the_endpoint_without_web_search(self, caplog):
@@ -308,6 +313,29 @@ class TestUnsupportedToolDrop:
         assert outbound == [self._SHELL_TOOL, self._NAMESPACE_TOOL]
         dropped = [r.getMessage() for r in caplog.records if "dropping unsupported tool type" in r.getMessage()]
         assert len(dropped) == 1 and "web_search" in dropped[0]
+
+    def test_web_search_reaches_the_endpoint_unchanged_for_a_model_that_supports_it(self, caplog):
+        web_search: Final = {
+            "type": "web_search",
+            "external_web_access": True,
+            "search_context_size": "low",
+            "filters": {"allowed_domains": ["aws.amazon.com"]},
+            "user_location": {"type": "approximate", "country": "US"},
+        }
+        supports: Final = {MODEL: {"supported_endpoints": ["/v1/responses"], "supports_web_search": True}}
+        with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+            outbound = self._outbound_tools([self._SHELL_TOOL, web_search, self._NAMESPACE_TOOL], supports)
+        assert outbound == [self._SHELL_TOOL, web_search, self._NAMESPACE_TOOL]
+        assert not [r for r in caplog.records if "dropping unsupported tool type" in r.getMessage()]
+
+    @pytest.mark.parametrize("flag", [False, None, "true"])
+    def test_web_search_is_dropped_unless_the_cost_map_says_true(self, flag):
+        model_cost: Final = {MODEL: {"supported_endpoints": ["/v1/responses"], "supports_web_search": flag}}
+        assert self._outbound_tools([self._SHELL_TOOL, self._WEB_SEARCH_TOOL], model_cost) == [self._SHELL_TOOL]
+
+    def test_web_search_flag_on_the_bedrock_prefixed_entry_counts(self):
+        model_cost: Final = {f"bedrock/{MODEL}": {"supported_endpoints": ["/v1/responses"], "supports_web_search": True}}
+        assert self._outbound_tools([self._WEB_SEARCH_TOOL], model_cost) == [self._WEB_SEARCH_TOOL]
 
     def test_only_unsupported_tools_means_no_tools_key(self):
         assert self._outbound_tools([self._WEB_SEARCH_TOOL, {"type": "web_search_preview"}]) is None

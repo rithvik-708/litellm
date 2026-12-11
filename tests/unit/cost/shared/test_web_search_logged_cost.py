@@ -208,3 +208,66 @@ async def test_responses_web_search_logged_cost_adds_the_per_query_cost_for_the_
 
     assert (payload["prompt_tokens"], payload["completion_tokens"]) == (_PROMPT_TOKENS, _COMPLETION_TOKENS)
     assert payload["response_cost"] == pytest.approx(_expected_cost(payload, size), abs=1e-12)
+
+
+_BEDROCK_MODEL: Final = "us.openai.gpt-sized-search-unit"
+_BEDROCK_RESPONSES_URL: Final = "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1/responses"
+
+
+@pytest.fixture
+def bedrock_web_search_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    entry: Final = {
+        "input_cost_per_token": _INPUT_COST,
+        "output_cost_per_token": _OUTPUT_COST,
+        "litellm_provider": "bedrock_converse",
+        "mode": "chat",
+        "max_input_tokens": 4096,
+        "max_output_tokens": 4096,
+        "supported_endpoints": ["/v1/chat/completions", "/v1/responses"],
+        "supports_web_search": True,
+        "search_context_cost_per_query": _PER_QUERY,
+    }
+    monkeypatch.setitem(litellm.model_cost, _BEDROCK_MODEL, entry)
+    monkeypatch.setitem(litellm.model_cost, f"bedrock/{_BEDROCK_MODEL}", entry)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False])
+async def test_bedrock_runtime_responses_web_search_is_sent_and_billed_per_query(
+    stream: bool,
+    bedrock_web_search_model: None,
+    recorder: _CostRecorder,
+    respx_mock: respx.MockRouter,
+) -> None:
+    body: Final = {**_RESPONSES_BODY, "model": _BEDROCK_MODEL}
+    events: Final = (
+        {"type": "response.created", "response": {**body, "status": "in_progress", "output": []}},
+        {"type": "response.completed", "response": body},
+    )
+    route: Final = respx_mock.post(_BEDROCK_RESPONSES_URL).mock(
+        return_value=httpx.Response(
+            200,
+            text="".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events),
+            headers={"content-type": "text/event-stream"},
+        )
+        if stream
+        else httpx.Response(200, json=body)
+    )
+    web_search: Final = {"type": "web_search", "search_context_size": "low"}
+
+    response: Final = await litellm.aresponses(
+        model=f"bedrock/{_BEDROCK_MODEL}",
+        input=[{"role": "user", "content": "What was a positive news story from today?"}],
+        tools=[web_search],
+        stream=stream,
+        api_key="bedrock-unit-test",
+        aws_region_name="us-east-1",
+    )
+    if stream:
+        assert [event async for event in response]
+    payload: Final = await _logged_cost(recorder)
+
+    assert json.loads(route.calls.last.request.content)["tools"] == [web_search]
+    assert payload["response_cost"] == pytest.approx(
+        _expected_cost(payload, "search_context_size_low"), abs=1e-12
+    ), payload

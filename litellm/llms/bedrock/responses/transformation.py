@@ -11,11 +11,12 @@ Payloads and SSE follow the OpenAI Responses spec, so this inherits
 OpenAIResponsesAPIConfig and overrides only the endpoint URL, authentication, the
 Codex history-item normalization the endpoint requires, and the tool filter below.
 
-Tools: bedrock-runtime runs no server-side tools, so it rejects Codex's default
-``web_search`` tool with "web search is not supported for this request". The
-Converse bridge dropped that tool silently (Converse has no web search either),
-so this config drops every tool type the endpoint rejects the same way. The
-supported set is the one bedrock-runtime's own validation error names.
+Tools: bedrock-runtime rejects tool types it does not run, such as Codex's default
+``web_search`` tool on a model without hosted web search ("web search is not
+supported for this request"). The Converse bridge dropped that tool silently, so
+this config drops every tool type the endpoint rejects the same way. The supported
+set is the one bedrock-runtime's own validation error names, plus ``web_search``
+for models whose cost-map entry sets ``supports_web_search``.
 
 Parity with the Converse bridge on what it used to accept: ``background`` never
 reached Converse (the bridge answered synchronously), while bedrock-runtime rejects
@@ -59,6 +60,7 @@ from litellm.llms.bedrock.common_utils import (
     BedrockError,
     bedrock_model_encrypts_agent_messages,
     bedrock_reasoning_effort_disabled,
+    bedrock_runtime_supports_web_search,
     bedrock_supports_openai_responses,
     strip_bedrock_runtime_route_suffix,
 )
@@ -87,6 +89,12 @@ IMAGE_BLOCK_TYPES: Final = frozenset({"input_image", "computer_screenshot"})
 
 def _without_chat_completions_route(model: str) -> str:
     return model.removeprefix(BEDROCK_CHAT_COMPLETIONS_ROUTE_PREFIX)
+
+
+def _supported_tool_types(model: str) -> frozenset[str]:
+    if bedrock_runtime_supports_web_search(_without_chat_completions_route(model), litellm.model_cost):
+        return BEDROCK_RUNTIME_SUPPORTED_RESPONSE_TOOL_TYPES | frozenset({"web_search"})
+    return BEDROCK_RUNTIME_SUPPORTED_RESPONSE_TOOL_TYPES
 
 
 def resolve_bedrock_bearer_token(api_key: str | None) -> str | None:
@@ -331,13 +339,14 @@ class BedrockOpenAIResponsesConfig(BaseAWSLLM, OpenAIResponsesAPIConfig):
         tools: Final = params.get("tools")
         if not isinstance(tools, list):
             return params
-        kept, dropped_types = drop_unsupported_tools(tools, BEDROCK_RUNTIME_SUPPORTED_RESPONSE_TOOL_TYPES)
+        supported_tool_types: Final = _supported_tool_types(model)
+        kept, dropped_types = drop_unsupported_tools(tools, supported_tool_types)
         if not dropped_types:
             return params
         verbose_logger.warning(
             "Bedrock Runtime Responses API: dropping unsupported tool type(s) %s (supported: %s).",
             list(dropped_types),
-            sorted(BEDROCK_RUNTIME_SUPPORTED_RESPONSE_TOOL_TYPES),
+            sorted(supported_tool_types),
         )
         without_tools: Final = {key: value for key, value in params.items() if key != "tools"}
         if not kept:

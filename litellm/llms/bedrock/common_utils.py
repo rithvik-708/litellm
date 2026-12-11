@@ -1819,11 +1819,22 @@ def bedrock_supports_openai_responses(model: str | None, model_cost: Mapping[str
     """
     if not model:
         return False
-    candidates: Final = (model_cost.get(key) for key in (model, f"bedrock/{model}"))
     return any(
-        isinstance(entry, Mapping) and "/v1/responses" in (entry.get("supported_endpoints") or ())
-        for entry in candidates
+        "/v1/responses" in (entry.get("supported_endpoints") or ()) for entry in _bedrock_cost_entries(model, model_cost)
     )
+
+
+def bedrock_runtime_supports_web_search(model: str, model_cost: Mapping[str, object]) -> bool:
+    """Whether bedrock-runtime runs the hosted ``web_search`` Responses tool for this model.
+
+    Read from ``supports_web_search`` in the cost map, so only an explicit ``true`` sends the tool.
+    """
+    return any(entry.get("supports_web_search") is True for entry in _bedrock_cost_entries(model, model_cost))
+
+
+def _bedrock_cost_entries(model: str, model_cost: Mapping[str, object]) -> Iterator[Mapping[str, object]]:
+    candidates: Final = (model_cost.get(key) for key in (model, f"bedrock/{model}"))
+    return (entry for entry in candidates if isinstance(entry, Mapping))
 
 
 def build_mantle_messages_url(

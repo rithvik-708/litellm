@@ -248,6 +248,25 @@ def test_bedrock_mantle_route_rows_price_like_their_bedrock_mantle_provider_rows
     assert _mantle_route_rows_priced_apart_from_their_provider_row(prices) == ()
 
 
+def _runtime_web_search_rows_unlike_their_mantle_row(
+    prices: Mapping[str, Mapping[str, object]],
+) -> Mapping[str, object]:
+    flagged: Final = tuple(key for key, row in prices.items() if row.get("supports_web_search") is True)
+    runtime_rows: Final = {
+        key: prices.get(f"bedrock_mantle/{key.partition('.')[2]}") for key in flagged if key.startswith(("us.", "global."))
+    }
+    return {
+        key: mantle_row
+        for key, mantle_row in runtime_rows.items()
+        if mantle_row is not None
+        and mantle_row.get("search_context_cost_per_query") != prices[key].get("search_context_cost_per_query")
+    }
+
+
+def test_bedrock_runtime_web_search_rows_bill_searches_like_their_bedrock_mantle_row(prices: dict) -> None:
+    assert _runtime_web_search_rows_unlike_their_mantle_row(prices) == {}
+
+
 @pytest.mark.parametrize("model", ("anthropic.claude-sonnet-5-5", "anthropic.claude-haiku-5-5"))
 def test_claude_5_5_costs_the_same_on_both_govcloud_bedrock_prefixes(
     model: str, local_model_cost_map: None, prices: dict
