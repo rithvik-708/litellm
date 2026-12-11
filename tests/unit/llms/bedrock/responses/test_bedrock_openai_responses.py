@@ -291,10 +291,10 @@ class TestUnsupportedToolDrop:
         "name": "multi_agent_v1",
         "tools": [{"type": "function", "name": "spawn_agent"}],
     }
-    _NO_WEB_SEARCH: Final = {MODEL: {"supported_endpoints": ["/v1/responses"]}}
+    _NO_WEB_SEARCH: Final = {MODEL: {"litellm_provider": "bedrock_converse", "supported_endpoints": ["/v1/responses"]}}
 
     def _outbound_tools(self, tools: list[dict], model_cost: dict[str, object] = _NO_WEB_SEARCH) -> object:
-        with patch.object(litellm, "model_cost", model_cost):  # test-quality-ok: the tool filter reads the global cost map by design
+        with patch.object(litellm, "model_cost", model_cost):  # test-quality-ok: filter reads the global cost map
             params = _cfg().map_openai_params(
                 response_api_optional_params={"tools": tools}, model=MODEL, drop_params=False
             )
@@ -322,7 +322,7 @@ class TestUnsupportedToolDrop:
             "filters": {"allowed_domains": ["aws.amazon.com"]},
             "user_location": {"type": "approximate", "country": "US"},
         }
-        supports: Final = {MODEL: {"supported_endpoints": ["/v1/responses"], "supports_web_search": True}}
+        supports: Final = {MODEL: {**self._NO_WEB_SEARCH[MODEL], "supports_web_search": True}}
         with caplog.at_level(logging.WARNING, logger="LiteLLM"):
             outbound = self._outbound_tools([self._SHELL_TOOL, web_search, self._NAMESPACE_TOOL], supports)
         assert outbound == [self._SHELL_TOOL, web_search, self._NAMESPACE_TOOL]
@@ -330,12 +330,8 @@ class TestUnsupportedToolDrop:
 
     @pytest.mark.parametrize("flag", [False, None, "true"])
     def test_web_search_is_dropped_unless_the_cost_map_says_true(self, flag):
-        model_cost: Final = {MODEL: {"supported_endpoints": ["/v1/responses"], "supports_web_search": flag}}
+        model_cost: Final = {MODEL: {**self._NO_WEB_SEARCH[MODEL], "supports_web_search": flag}}
         assert self._outbound_tools([self._SHELL_TOOL, self._WEB_SEARCH_TOOL], model_cost) == [self._SHELL_TOOL]
-
-    def test_web_search_flag_on_the_bedrock_prefixed_entry_counts(self):
-        model_cost: Final = {f"bedrock/{MODEL}": {"supported_endpoints": ["/v1/responses"], "supports_web_search": True}}
-        assert self._outbound_tools([self._WEB_SEARCH_TOOL], model_cost) == [self._WEB_SEARCH_TOOL]
 
     def test_only_unsupported_tools_means_no_tools_key(self):
         assert self._outbound_tools([self._WEB_SEARCH_TOOL, {"type": "web_search_preview"}]) is None

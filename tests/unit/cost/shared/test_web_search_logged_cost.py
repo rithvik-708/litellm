@@ -268,6 +268,6 @@ async def test_bedrock_runtime_responses_web_search_is_sent_and_billed_per_query
     payload: Final = await _logged_cost(recorder)
 
     assert json.loads(route.calls.last.request.content)["tools"] == [web_search]
-    assert payload["response_cost"] == pytest.approx(
-        _expected_cost(payload, "search_context_size_low"), abs=1e-12
-    ), payload
+    assert payload["response_cost"] == pytest.approx(_expected_cost(payload, "search_context_size_low"), abs=1e-12), (
+        payload
+    )

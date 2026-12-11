@@ -253,7 +253,9 @@ def _runtime_web_search_rows_unlike_their_mantle_row(
 ) -> Mapping[str, object]:
     flagged: Final = tuple(key for key, row in prices.items() if row.get("supports_web_search") is True)
     runtime_rows: Final = {
-        key: prices.get(f"bedrock_mantle/{key.partition('.')[2]}") for key in flagged if key.startswith(("us.", "global."))
+        key: prices.get(f"bedrock_mantle/{key.partition('.')[2]}")
+        for key in flagged
+        if key.startswith(("us.", "global."))
     }
     return {
         key: mantle_row

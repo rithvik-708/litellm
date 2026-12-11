@@ -92,7 +92,7 @@ def _without_chat_completions_route(model: str) -> str:
 
 
 def _supported_tool_types(model: str) -> frozenset[str]:
-    if bedrock_runtime_supports_web_search(_without_chat_completions_route(model), litellm.model_cost):
+    if bedrock_runtime_supports_web_search(_without_chat_completions_route(model)):
         return BEDROCK_RUNTIME_SUPPORTED_RESPONSE_TOOL_TYPES | frozenset({"web_search"})
     return BEDROCK_RUNTIME_SUPPORTED_RESPONSE_TOOL_TYPES
 
